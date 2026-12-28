@@ -1,0 +1,1 @@
+{"tasks":[{"created_on":"2026-01-01","due_date":"2026-01-10","id":"plan","priority":4,"status":"completed","tags":["work"],"title":"四半期計画を立てる"},{"created_on":"2026-01-01","due_date":"2026-01-17","id":"report","priority":3,"status":"pending","tags":["work","weekly"],"title":"週次レポート"},{"id":"legacy","title":"旧形式のタスク（任意項目なし）"}],"version":1}
