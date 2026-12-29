@@ -479,6 +479,8 @@ def print_plan(args, plan):
               f"({c['model']} / effort={c['effort']}): {names}")
     print(f"記録先: {args.out} (.jsonl / .csv)")
     print(f"単一モデル検査: {args.single_model}")
+    if args.provider == "codex":
+        print(f"codex の実行環境: {args.codex_image or 'ホスト'}")
     if args.provider == "antigravity":
         print(f"agy の実行環境: {args.agy_image or 'ホスト'}")
     print(f"2倍補正: {args.double_quota}")
@@ -686,6 +688,8 @@ def main(argv=None):
     parser.add_argument("--out", help="記録ファイルのベースパス（拡張子なし）")
     parser.add_argument("--claude-bin", default="claude",
                         help="claude実行ファイル（既定: claude）")
+    parser.add_argument("--codex-image",
+                        help="codex を隔離実行する Docker イメージ（コンテナ内では全操作を許可）")
     parser.add_argument("--agy-image",
                         help="agy を隔離実行する Docker イメージ（コンテナ内では全操作を許可）")
     parser.add_argument("--permission-mode", default="acceptEdits",
@@ -716,6 +720,8 @@ def main(argv=None):
 
     if args.settle_seconds < 0 or args.usage_timeout <= 0:
         parser.error("反映待ちは0秒以上、取得タイムアウトは正の値を指定してください")
+    if args.codex_image and args.provider != "codex":
+        parser.error("--codex-image は Codex 専用です")
     if args.agy_image and args.provider != "antigravity":
         parser.error("--agy-image は Antigravity 専用です")
     if args.single_model and args.provider != "claude":

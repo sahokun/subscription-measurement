@@ -46,6 +46,17 @@ python3 runner.py --provider antigravity --agy-image subscription-measurement-ag
 
 ログインは初回だけ必要です。認証情報は Docker ボリューム `subscription-measurement-agy-home` に保存されます。課題ごとに空のホームで起動し、見せるのは作業コピー、`agy` 本体、この認証情報、会話記録の出力先だけです。コンテナ内の `agy` は認証情報を読むことができ、インターネットにも接続できます。会話記録は `results/work-…/<実行ID>-transcript/` に残り、使用モデルと権限拒否の有無を確認できます。
 
+### Codex を Docker で隔離する
+
+Ubuntu の AppArmor 制限などで Codex 内蔵の `bwrap` サンドボックスが使えない場合、同じイメージで `--codex-image` を指定すると Docker コンテナ内で `--dangerously-bypass-approvals-and-sandbox` を使って実行できます。利用枠の読み取り（`account/rateLimits/read`）はホスト側で実行します。
+
+```bash
+python3 runner.py --provider codex --codex-image subscription-measurement-agy \
+  --tasks billing-bugfix,spec-feature,log-forensics --dry-run
+```
+
+課題ごとに空の tmpfs ホームで起動し、作業コピー、`codex` バイナリ群のあるディレクトリ（`codex-code-mode-host` を含む、読み取り専用）、`~/.codex/auth.json`（読み取り専用でマウントし tmpfs にコピー）だけを見せます。`codex exec --json` の生出力は `results/work-…/<実行ID>-codex.jsonl` に残ります。
+
 ## Claude Code の本測定
 
 サブスクリプションでログインした Claude Code が必要です。既定のモデル ID は `claude-opus-5-6` と `claude-sonnet-5-6` です。利用できるモデルは環境で確認してください。構成を変更する場合は `--config opus-medium=opus:medium --config opus-high=opus:high --config sonnet-high=sonnet:high` のように指定します。実行後は JSONL の `model_usage` で使用モデルを確認してください。

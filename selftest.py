@@ -133,14 +133,20 @@ def main():
     check("Antigravity cache", gemini["cache_read_input_tokens"] == 42)
     check("Antigravity failure", "error" in providers.parse_result(
         "antigravity", '{"status":"ERROR"}'))
+    check("Codex on host", providers.codex_command(None) == ["codex"])
     check("Antigravity on host", providers.agy_command(None) == ["agy"])
     import tempfile
     with tempfile.TemporaryDirectory() as tmp, \
             patch.object(providers.shutil, "which", return_value="/usr/bin/true"):
         cmd = providers.agy_command("img", tmp + "/copy", "n")
+        codex_cmd = providers.codex_command("img", tmp + "/copy", "n")
     targets = [cmd[i + 1].split(":", 1)[1] for i, part in enumerate(cmd) if part == "-v"]
     check("Antigravity container mounts", targets == [
         "/usr/local/bin/agy:ro", "/auth:ro", "/work", "/transcript"])
+    codex_targets = [codex_cmd[i + 1].split(":", 1)[1]
+                     for i, part in enumerate(codex_cmd) if part == "-v"]
+    check("Codex container mounts", codex_targets == [
+        "/opt/codex-bin:ro", "/auth/auth.json:ro", "/work"])
     stale = {"seven_day": 2.1, "five_hour": 8.6, "reset": "a", "short_reset": "a"}
     fresh = {"seven_day": 2.9, "five_hour": 0.1, "reset": "a", "short_reset": "b"}
     check("Antigravity latest reading", providers.latest_reading([fresh, stale]) == fresh)

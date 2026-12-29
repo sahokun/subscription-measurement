@@ -40,6 +40,36 @@ fi
 exit $rc
 """
 
+CODEX_ENTRY = """
+set -eu
+mkdir -p "$HOME/.codex"
+cp /auth/auth.json "$HOME/.codex/auth.json"
+chmod 600 "$HOME/.codex/auth.json"
+exec /opt/codex-bin/codex "$@"
+"""
+
+
+def codex_command(image, workdir=None, name=None):
+    """codex の起動コマンド。image があれば、作業コピーだけを見せたコンテナで動かす。"""
+    if not image:
+        return ["codex"]
+    binary = shutil.which("codex")
+    if not binary:
+        raise RuntimeError("codex not found")
+    bin_dir = Path(binary).resolve().parent
+    auth_file = Path.home() / ".codex" / "auth.json"
+    cmd = ["docker", "run", "--rm", "--cap-drop", "ALL",
+           "--security-opt", "no-new-privileges",
+           "--user", f"{os.getuid()}:{os.getgid()}",
+           "-v", f"{bin_dir}:/opt/codex-bin:ro",
+           "-v", f"{auth_file}:/auth/auth.json:ro",
+           "--tmpfs", f"/home/bench:exec,mode=700,uid={os.getuid()},gid={os.getgid()}"]
+    if name:
+        cmd += ["--name", name]
+    if workdir:
+        cmd += ["-v", f"{Path(workdir).resolve()}:/work"]
+    return cmd + [image, "sh", "-c", CODEX_ENTRY, "codex"]
+
 
 def agy_command(image, workdir=None, name=None):
     """agy の起動コマンド。image があれば、作業コピーだけを見せたコンテナで動かす。"""
@@ -163,10 +193,15 @@ def run_task(args, config, task, workdir):
     prompt = task["prompt"].read_text(encoding="utf-8")
     container = None
     if args.provider == "codex":
-        cmd = ["codex", "exec", "--json", "--ephemeral", "--skip-git-repo-check",
-               "--sandbox", "workspace-write", "--ignore-rules", "--ignore-user-config",
-               "--model", config["model"], "-c",
-               "model_reasoning_effort=" + json.dumps(config["effort"]), prompt]
+        if args.codex_image:
+            container = f"codex-bench-{uuid.uuid4().hex[:12]}"
+        cmd = codex_command(args.codex_image, workdir, container)
+        sandbox_args = (["--dangerously-bypass-approvals-and-sandbox"]
+                        if args.codex_image else ["--sandbox", "workspace-write"])
+        cmd += ["exec", "--json", "--ephemeral", "--skip-git-repo-check",
+                *sandbox_args, "--ignore-rules", "--ignore-user-config",
+                "--model", config["model"], "-c",
+                "model_reasoning_effort=" + json.dumps(config["effort"]), prompt]
     else:
         if args.agy_image:
             container = f"agy-bench-{uuid.uuid4().hex[:12]}"
@@ -177,12 +212,20 @@ def run_task(args, config, task, workdir):
                 "--model", config["model"], "--effort", config["effort"], "-p", prompt]
     started = time.monotonic()
     try:
-        proc = subprocess.run(cmd, cwd=workdir, capture_output=True, text=True,
+        proc = subprocess.run(cmd, cwd=workdir, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True,
                               encoding="utf-8", errors="replace", timeout=args.task_timeout)
     except subprocess.TimeoutExpired:
         if container:
             subprocess.run(["docker", "rm", "-f", container], capture_output=True)
         raise
+    if args.provider == "codex" and args.codex_image:
+        workdir = Path(workdir).resolve()
+        workdir.with_name(workdir.name + "-codex.jsonl").write_text(
+            proc.stdout, encoding="utf-8")
+        if proc.stderr:
+            workdir.with_name(workdir.name + "-codex.stderr").write_text(
+                proc.stderr, encoding="utf-8")
     try:
         result = parse_result(args.provider, proc.stdout)
     except (ValueError, AttributeError, TypeError):
