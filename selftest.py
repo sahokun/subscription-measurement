@@ -7,6 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import aggregate
+import providers
 import runner
 
 
@@ -103,6 +104,43 @@ def main():
             pass
         else:
             raise AssertionError("mid-task sample accepted")
+
+    clean = dict(manual[0], single_model=True, model_valid=True,
+                 model="claude-sonnet-5-6", block_id="clean",
+                 model_usage={"claude-sonnet-5-6": {}})
+    mixed = dict(clean, block_id="mixed",
+                 model_usage={"claude-sonnet-5-6": {}, "claude-opus-5-6": {}})
+    check("exclude entire mixed block", aggregate.summarize(
+        [clean, mixed, dict(clean, block_id="mixed")])[0]["tasks"] == 1)
+    check("missing model usage", not runner.matches_model(dict(clean, model_usage={})))
+    check("wrong model", not runner.matches_model(dict(clean, model="claude-opus-5-6")))
+    try:
+        aggregate.summarize([clean, manual[0]])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("measurement modes combined")
+
+    codex = providers.parse_result("codex", json.dumps({
+        "type": "turn.completed",
+        "usage": {"input_tokens": 120, "cached_input_tokens": 90, "output_tokens": 18}
+    }))
+    check("Codex uncached input", codex["input_tokens"] == 30)
+    check("Codex incomplete turn", "error" in providers.parse_result("codex", ""))
+    gemini = providers.parse_result("antigravity", json.dumps({
+        "status": "SUCCESS", "usage": {"output_tokens": 12, "cache_read_tokens": 42}
+    }))
+    check("Antigravity cache", gemini["cache_read_input_tokens"] == 42)
+    check("Antigravity failure", "error" in providers.parse_result(
+        "antigravity", '{"status":"ERROR"}'))
+    integer = dict(manual[0], provider="codex", usage_source="codex", seven_day_delta=0)
+    check("Codex integer resolution", aggregate.summarize([integer])[0]["delta_per_task_err_worst"] == 1)
+    try:
+        aggregate.summarize([integer, manual[0]])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("different providers combined")
 
     # --- task discovery ---
     tasks = runner.discover_tasks()

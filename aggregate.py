@@ -19,6 +19,8 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+from runner import matches_model
+
 
 def load_records(paths, include_mock):
     records = []
@@ -43,6 +45,24 @@ def corrected_delta(row):
 
 
 def summarize(records, monthly_fee=20.0, weeks_per_month=4.345):
+    providers = {r.get("provider", "claude") for r in records}
+    if len(providers) > 1:
+        raise ValueError("異なるプロバイダーの記録は別々に集計してください")
+    modes = {bool(r.get("single_model")) for r in records}
+    if len(modes) > 1:
+        raise ValueError("単一モデル測定と通常測定は別々に集計してください")
+    if modes == {True}:
+        invalid = {r["block_id"] for r in records
+                   if r.get("model_valid") is not True
+                   or (r["record_type"] == "task" and not matches_model(r))}
+        for block_id in sorted(invalid):
+            print(f"モデル検査に失敗したブロックを除外: {block_id}", file=sys.stderr)
+        configs_before = {r["config"] for r in records}
+        records = [r for r in records if r["block_id"] not in invalid]
+        if not records:
+            raise ValueError("単一モデル検査を通過したブロックがありません")
+        if {r["config"] for r in records} != configs_before:
+            raise ValueError("モデル検査の結果、有効なブロックがない構成があります")
     tasks = [r for r in records if r.get("record_type") == "task"]
     blocks = [r for r in records if r.get("record_type") == "block"]
     if len({bool(r.get("mock")) for r in records}) > 1:
@@ -108,25 +128,24 @@ def summarize(records, monthly_fee=20.0, weeks_per_month=4.345):
             raise ValueError("構成ごとの課題と反復数を揃えてください")
         delta_per_task = e["delta_total"] / n
         err_total_worst = sum(
-            (1.0 if row.get("usage_source") in ("manual", "manual-fallback", "coarse") else 0.1)
+            (1.0 if row.get("usage_source") in ("manual", "manual-fallback", "coarse", "codex") else 0.1)
             * (2 if row.get("double_quota") else 1)
             for row in tasks + blocks
             if row["config"] == name and corrected_delta(row) is not None
         )
-        err_per_task = (err_total_worst / e["delta_tasks"]
-                        if e["delta_tasks"] else None)
+        err_per_task = None if "antigravity" in providers else err_total_worst / n
         effective = (monthly_fee * delta_per_task / (100 * weeks_per_month)
                      if delta_per_task is not None else None)
         effective_err = (monthly_fee * err_per_task / (100 * weeks_per_month)
                          if err_per_task is not None else None)
         success_rate = e["successes"] / n if n else None
         results.append({
-            **e,
+            **e, "provider": next(iter(providers)),
             "success_rate": success_rate,
             "delta_per_task": delta_per_task,
             "delta_per_task_err_worst": err_per_task,
             "delta_rel_err": (err_per_task / delta_per_task
-                              if delta_per_task else None),
+                              if delta_per_task and err_per_task is not None else None),
             "effective_usd_per_task": effective,
             "effective_usd_per_task_err": effective_err,
             "effective_usd_per_success": (
@@ -157,10 +176,14 @@ def print_report(results, baseline):
           "実効$/成功 | API$/task | 秒/task |")
     print("|---|---:|---:|---:|---:|---:|---:|---:|")
     for r in results:
+        delta_error = r["delta_per_task_err_worst"]
+        cost_error = r["effective_usd_per_task_err"]
+        delta_suffix = f" ±{delta_error:.3f}" if delta_error is not None else ""
+        cost_suffix = f" ±{cost_error:.4f}" if cost_error is not None else ""
         print(f"| {r['config']} ({r['model']}/{r['effort']}) | {r['tasks']} | "
               f"{fmt(r['success_rate'] * 100 if r['success_rate'] is not None else None, 0, '%')} | "
-              f"{fmt(r['delta_per_task'], 3)} ±{fmt(r['delta_per_task_err_worst'], 3)} | "
-              f"{fmt(r['effective_usd_per_task'])} ±{fmt(r['effective_usd_per_task_err'])} | "
+              f"{fmt(r['delta_per_task'], 3)}{delta_suffix} | "
+              f"{fmt(r['effective_usd_per_task'])}{cost_suffix} | "
               f"{fmt(r['effective_usd_per_success'])} | "
               f"{fmt(r['api_cost_per_task'], 3)} | "
               f"{fmt(r['seconds_per_task'], 0)} |")
@@ -173,7 +196,7 @@ def print_report(results, baseline):
               f"cache_read={fmt(tokens['cache_read_input_tokens'], 0)}"
               + ("（2倍期間の記録を含むためΔは2倍補正済み）"
                  if r["double_quota_any"] else ""))
-        if r["delta_total"] < 0.5:
+        if r["provider"] == "claude" and r["delta_total"] < 0.5:
             print(f"  警告: {r['config']} の総Δが0.5%未満です。"
                   "読み取り誤差が相対的に大きいので、ブロックを増やしてください。")
     base = next((r for r in results if r["config"] == baseline), None)
@@ -212,7 +235,10 @@ def main(argv=None):
     if not math.isfinite(args.monthly_fee) or args.monthly_fee < 0 or not math.isfinite(args.weeks_per_month) or args.weeks_per_month <= 0:
         parser.error("月額は0以上、月あたりの週数は正の有限値を指定してください")
     records = load_records(args.files, args.include_mock)
-    results = summarize(records, args.monthly_fee, args.weeks_per_month)
+    try:
+        results = summarize(records, args.monthly_fee, args.weeks_per_month)
+    except ValueError as exc:
+        parser.error(str(exc))
     print_report(results, args.baseline)
     if args.json:
         print("\n```json")

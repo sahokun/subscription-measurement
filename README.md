@@ -1,4 +1,4 @@
-# Claude Code のサブスクリプション利用枠を測る
+# Claude Code・Codex・Antigravity のサブスクリプション利用枠を測る
 
 同じ Python 課題を複数のモデルと推論強度（effort）で実行し、週間利用枠の消費とテスト合格率を比較します。主な問いは、Opus の effort を high から medium に下げると、どの程度の成功率を保ちながら利用枠を節約できるかです。Sonnet high も比較対象に含めます。
 
@@ -15,7 +15,25 @@ python3 aggregate.py results/mock-check.jsonl --include-mock
 
 ここまでは Claude Code を呼び出しません。模擬値は記録と集計の確認用です。同じ出力名を使うと記録を追記します。
 
-## 本測定
+## Codex と Antigravity
+
+測定する CLI にサブスクリプションでログインし、同じアカウントでの並行利用を止めます。次のコマンドで重量3課題の実行計画を確認できます。
+
+```bash
+python3 runner.py --provider codex --tasks billing-bugfix,spec-feature,log-forensics --dry-run
+python3 runner.py --provider antigravity --tasks billing-bugfix,spec-feature,log-forensics --dry-run
+```
+
+| 指定 | 既定の構成 | 利用率の取得 |
+|---|---|---|
+| codex | GPT-6.3 Astra medium / low、GPT-6.2 Sol high | app-server の account/rateLimits/read から5時間・週間の使用率を整数％で取得 |
+| antigravity | Carbon medium、Neon high、Helium medium | agy usage --json の Gemini Models の残量比率を使用率に変換 |
+
+実測は利用枠を消費します。最初は課題を `interval-merge` に絞り、`--dry-run` を `--execute --i-understand-this-burns-quota` に置き換えてください。課題は隔離した環境で実行してください。Codex は workspace-write とユーザー設定・ルールの読み込みを省くオプションを使用し、Antigravity は accept-edits モードを使います。モデル名は要求した構成を示します。`--single-model` は Claude 専用です。
+
+実行後の反映待ちは既定60秒で、`--settle-seconds` で変更できます。Codex の消費量が表示上ゼロでも、1ポイント未満の変化があり得ます。Antigravity は更新の最小単位が不明なため誤差幅を表示しません。出力先と集計はサービスごとに分け、月額は `aggregate.py --monthly-fee` で指定してください。API換算額など取得できない値は表で「-」と表示します。
+
+## Claude Code の本測定
 
 サブスクリプションでログインした Claude Code が必要です。既定のモデル ID は `claude-opus-5-6` と `claude-sonnet-5-6` です。利用できるモデルは環境で確認してください。構成を変更する場合は `--config opus-medium=opus:medium --config opus-high=opus:high --config sonnet-high=sonnet:high` のように指定します。実行後は JSONL の `model_usage` で使用モデルを確認してください。
 
@@ -27,6 +45,20 @@ python3 runner.py --execute --i-understand-this-burns-quota \
 ```
 
 この例では3構成で各3課題を2回ずつ、計18回実行します。終了時に表示される `python3 aggregate.py results/run-….jsonl` を実行すると比較表が出ます。CSV も同時に保存します。作業コピー、テスト出力、測定記録を含む `results/` は Git の対象外です。
+
+## Claude Code で単一モデルを比較する
+
+`--single-model` を指定すると、課題を実行する Claude Code に `--setting-sources project,local` を渡します。ユーザー設定のエージェント、フック、権限ルールも読み込み対象から外れるため、隔離した実行環境で使ってください。課題ごとに Agent と Task ツールを禁止し、組み込み Advisor も無効にします。
+
+次のコマンドで Sonnet high の実行計画を確認できます。
+
+```bash
+python3 runner.py --single-model --config sonnet-high=claude-sonnet-5-6:high --tasks interval-merge --dry-run
+```
+
+実測時は `--dry-run` を `--execute --i-understand-this-burns-quota` に置き換えます。軽量課題の合格と JSONL の `model_valid` が true であることを確認してから、全構成に同じオプションを付けて重量課題を実行します。
+
+完全なモデル ID を指定してください。各課題の `model_usage` のキーが指定 ID だけの場合に検査を通過します。欠落や別モデルの使用があると、集計時に該当ブロック全体を除外します。課題ごとの測定でも除外単位は同じです。除外後に構成間の課題や反復数が揃わない場合は比較を中止します。通常測定と単一モデル測定は別ファイルに保存し、別々に集計してください。
 
 ## 課題セット
 
@@ -43,7 +75,25 @@ python3 runner.py --execute --i-understand-this-burns-quota \
 | cron-next | cron式の次回実行時刻（ステップ・曜日OR条件・うるう年） |
 | rate-limiter | トークンバケット（補充・容量上限・時刻巻き戻し・非破壊な残量確認） |
 
-### 本測定用（重い3件）
+### Codex と Antigravity
+
+測定する CLI にサブスクリプションでログインし、同じアカウントでの並行利用を止めます。次のコマンドで重量3課題の実行計画を確認できます。
+
+```bash
+python3 runner.py --provider codex --tasks billing-bugfix,spec-feature,log-forensics --dry-run
+python3 runner.py --provider antigravity --tasks billing-bugfix,spec-feature,log-forensics --dry-run
+```
+
+| 指定 | 既定の構成 | 利用率の取得 |
+|---|---|---|
+| codex | GPT-6.3 Astra medium / low、GPT-6.2 Sol high | app-server の account/rateLimits/read から5時間・週間の使用率を整数％で取得 |
+| antigravity | Carbon medium、Neon high、Helium medium | agy usage --json の Gemini Models の残量比率を使用率に変換 |
+
+実測は利用枠を消費します。最初は課題を `interval-merge` に絞り、`--dry-run` を `--execute --i-understand-this-burns-quota` に置き換えてください。課題は隔離した環境で実行してください。Codex は workspace-write とユーザー設定・ルールの読み込みを省くオプションを使用し、Antigravity は accept-edits モードを使います。モデル名は要求した構成を示します。`--single-model` は Claude 専用です。
+
+実行後の反映待ちは既定60秒で、`--settle-seconds` で変更できます。Codex の消費量が表示上ゼロでも、1ポイント未満の変化があり得ます。Antigravity は更新の最小単位が不明なため誤差幅を表示しません。出力先と集計はサービスごとに分け、月額は `aggregate.py --monthly-fee` で指定してください。API換算額など取得できない値は表で「-」と表示します。
+
+## Claude Code の本測定用（重い3件）
 
 性質の違う3件で、探索量・文脈量・テスト往復がeffort差に出るよう設計しています。難易度目標はOpus mediumの成功率50〜80%程度で、highで上がる余地があることです（モデル実測ではなく、エッジケース数と探索量からの設計目標です）。
 

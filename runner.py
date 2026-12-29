@@ -13,6 +13,7 @@ is more accurate at 0.1% reading resolution.
 """
 
 import argparse
+import providers
 import csv
 import json
 import os
@@ -46,7 +47,7 @@ CSV_FIELDS = [
     "usage_source", "input_tokens", "output_tokens",
     "cache_creation_input_tokens", "cache_read_input_tokens",
     "total_cost_usd", "duration_s", "num_turns", "success",
-    "test_returncode", "error",
+    "test_returncode", "error", "provider", "single_model", "model_valid",
 ]
 
 
@@ -254,6 +255,14 @@ def get_reading(args, label, previous_as_of=None):
     if args.manual_usage:
         return manual_usage(label), "manual"
     try:
+        if args.provider != "claude":
+            if previous_as_of is not None:
+                time.sleep(args.settle_seconds)
+            reading = providers.read_quota(args.provider, args.usage_timeout)
+            if not all(0 <= reading[key] <= 100 for key in ("seven_day", "five_hour")):
+                raise ValueError("invalid quota percentage")
+            reading["as_of"] = now_iso()
+            return reading, args.provider
         reading, waited = read_usage_fresh(
             args.claude_bin, previous_as_of, args.usage_timeout)
         if not reading["as_of"] or reading["seven_day"] is None:
@@ -264,7 +273,7 @@ def get_reading(args, label, previous_as_of=None):
         source = "get_usage" if isinstance(window.get("utilization_precise"), (float, int)) else "coarse"
         return reading, source
     except Exception as exc:
-        print(f"  get_usage 失敗: {exc}", file=sys.stderr)
+        print(f"  利用率取得失敗: {exc}", file=sys.stderr)
         if args.no_manual_fallback or not sys.stdin.isatty():
             raise
         return manual_usage(label), "manual-fallback"
@@ -326,6 +335,11 @@ def run_tests(task, workdir, timeout=120):
     return True, 0, "\n".join(outputs)[-4000:]
 
 
+def matches_model(row):
+    usage = row.get("model_usage")
+    return isinstance(usage, dict) and set(usage) == {row["model"]}
+
+
 def run_claude_task(args, config, task, workdir):
     prompt = task["prompt"].read_text(encoding="utf-8")
     cmd = [args.claude_bin, "-p", prompt,
@@ -339,6 +353,12 @@ def run_claude_task(args, config, task, workdir):
     # CLAUDE_CODE_EFFORT_LEVEL overrides --effort, so pin it to the same value
     # to make the effective effort unambiguous.
     env["CLAUDE_CODE_EFFORT_LEVEL"] = config["effort"]
+    if args.single_model:
+        env["CLAUDE_CODE_DISABLE_ADVISOR_TOOL"] = "1"
+        cmd.extend(["--setting-sources", "project,local",
+                    "--disallowedTools", "Agent", "Task",
+                    "--append-system-prompt",
+                    "Work independently. Do not delegate or consult other models."])
     started = time.time()
     proc = subprocess.run(cmd, cwd=str(workdir), env=env, capture_output=True,
                           text=True, encoding="utf-8", errors="replace",
@@ -393,6 +413,11 @@ class Recorder:
         jsonl_path.parent.mkdir(parents=True, exist_ok=True)
         self._csv_new = not csv_path.exists() or csv_path.stat().st_size == 0
 
+        if not self._csv_new:
+            with csv_path.open(encoding="utf-8", newline="") as fh:
+                if next(csv.reader(fh), None) != CSV_FIELDS:
+                    raise SystemExit("CSV の列が異なります。別の --out を指定してください")
+
     def record(self, row):
         with open(self.jsonl_path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -411,6 +436,12 @@ def delta(after, before):
     if not 0 <= before <= after <= 100:
         return None
     return round(after - before, 4)
+
+
+def short_delta(after, before):
+    if before.get("short_reset") and before["short_reset"] != after.get("short_reset"):
+        return None
+    return delta(after["five_hour"], before["five_hour"])
 
 
 def weekly_delta(after, before):
@@ -436,7 +467,7 @@ def build_plan(args, configs, tasks):
 
 def print_plan(args, plan):
     total_tasks = sum(len(b["tasks"]) for b in plan)
-    print("=== 測定プラン ===")
+    print(f"=== 測定プラン {args.provider} ===")
     print(f"モード: {'mock' if args.mock else 'dry-run' if not args.execute else 'EXECUTE'}")
     print(f"測定単位: {'ブロック（構成ごと）' if args.measure == 'block' else 'タスクごと'}")
     print(f"ブロック数: {len(plan)} / タスク実行総数: {total_tasks}")
@@ -446,6 +477,7 @@ def print_plan(args, plan):
         print(f"  repeat{block['repeat']} {c['name']} "
               f"({c['model']} / effort={c['effort']}): {names}")
     print(f"記録先: {args.out} (.jsonl / .csv)")
+    print(f"単一モデル検査: {args.single_model}")
     print(f"2倍補正: {args.double_quota}")
 
 
@@ -460,9 +492,10 @@ def execute(args, plan):
     double = args.double_quota == "yes"
 
     if not args.mock:
-        version = subprocess.run([args.claude_bin, "--version"],
+        binary = {"claude": args.claude_bin, "codex": "codex", "antigravity": "agy"}[args.provider]
+        version = subprocess.run([binary, "--version"],
                                  capture_output=True, text=True)
-        print(f"claude version: {version.stdout.strip() or version.stderr.strip()}")
+        print(f"{binary} version: {version.stdout.strip() or version.stderr.strip()}")
 
     if args.idle_check_seconds > 0 and not args.mock:
         print(f"背景消費チェック: {args.idle_check_seconds}s 待機して枠の動きを見ます")
@@ -489,6 +522,7 @@ def execute(args, plan):
             print(f"  開始前 seven_day={block_before['seven_day']}% "
                   f"five_hour={block_before['five_hour']}% ({block_source})")
 
+        block_valid = True
         for task in block["tasks"]:
             run_id = f"{block_id}-{task['name']}"
             workdir = runs_dir / run_id
@@ -511,18 +545,20 @@ def execute(args, plan):
                           "cache_creation_input_tokens": cc,
                           "cache_read_input_tokens": cr,
                           "total_cost_usd": cost, "num_turns": 8,
-                          "wall_seconds": 60.0, "is_error": False}
+                          "wall_seconds": 60.0, "is_error": False,
+                          "model_usage": {config["model"]: {}}}
                 success, test_rc = (task["name"] != "cron-next"
                                     or config["effort"] == "high"), 0
                 if not success:
                     test_rc = 1
             else:
                 try:
-                    result = run_claude_task(args, config, task, workdir)
+                    run = run_claude_task if args.provider == "claude" else providers.run_task
+                    result = run(args, config, task, workdir)
                 except subprocess.TimeoutExpired:
                     result, error = {"wall_seconds": args.task_timeout}, "task timeout"
                 if result.get("returncode") or result.get("is_error"):
-                    error = "Claude CLI failed"
+                    error = f"{args.provider} CLI failed"
                 try:
                     success, test_rc, test_out = run_tests(task, workdir)
                 except subprocess.TimeoutExpired:
@@ -534,7 +570,7 @@ def execute(args, plan):
                 success = success and not error
 
             row = {
-                "record_type": "task", "timestamp": now_iso(),
+                "provider": args.provider, "record_type": "task", "timestamp": now_iso(),
                 "run_id": run_id, "block_id": block_id,
                 "config": config["name"], "model": config["model"],
                 "effort": config["effort"], "task": task["name"],
@@ -567,10 +603,15 @@ def execute(args, plan):
                     "seven_day_delta": weekly_delta(after, task_before),
                     "five_hour_before": task_before["five_hour"],
                     "five_hour_after": after["five_hour"],
-                    "five_hour_delta": delta(after["five_hour"],
-                                             task_before["five_hour"]),
+                    "five_hour_delta": short_delta(after, task_before),
                     "usage_source": task_source if task_source not in ("get_usage", "mock") else source,
                 })
+            row["single_model"] = args.single_model
+            if args.single_model:
+                row["model_valid"] = matches_model(row)
+                if not row["model_valid"]:
+                    block_valid = False
+                    print(f"モデル不一致または記録欠落: {run_id}", file=sys.stderr)
             recorder.record(row)
             print(f"    success={success} cost=${result.get('total_cost_usd')} "
                   f"time={row['duration_s']}s")
@@ -582,7 +623,7 @@ def execute(args, plan):
                 after, source = get_reading(args, f"{block_id} 終了後",
                                             block_before.get("as_of"))
             block_row = {
-                "record_type": "block", "timestamp": now_iso(),
+                "provider": args.provider, "record_type": "block", "timestamp": now_iso(),
                 "run_id": block_id, "block_id": block_id,
                 "config": config["name"], "model": config["model"],
                 "effort": config["effort"], "task": None,
@@ -594,14 +635,16 @@ def execute(args, plan):
                 "seven_day_delta": weekly_delta(after, block_before),
                 "five_hour_before": block_before["five_hour"],
                 "five_hour_after": after["five_hour"],
-                "five_hour_delta": delta(after["five_hour"],
-                                         block_before["five_hour"]),
+                "five_hour_delta": short_delta(after, block_before),
                 "usage_source": block_source if block_source not in ("get_usage", "mock") else source,
             }
+            block_row["single_model"] = args.single_model
+            if args.single_model:
+                block_row["model_valid"] = block_valid
             recorder.record(block_row)
             print(f"  ブロック消費 seven_day Δ={block_row['seven_day_delta']}% "
                   f"five_hour Δ={block_row['five_hour_delta']}%")
-            if (block_row["seven_day_delta"] or 0) < 0.5:
+            if args.provider == "claude" and (block_row["seven_day_delta"] or 0) < 0.5:
                 print("  注意: Δが0.5%未満です。0.1%刻みの読み取り誤差が相対的に"
                       "大きいので、ブロック数（--blocks）を増やすか課題を束ねてください。",
                       file=sys.stderr)
@@ -613,17 +656,22 @@ def execute(args, plan):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="Claudeサブスク枠消費の測定ランナー（既定はdry-run）")
+        description="サブスク枠消費の測定ランナー（既定はdry-run）")
+    parser.add_argument("--provider", choices=["claude", "codex", "antigravity"], default="claude")
+    parser.add_argument("--settle-seconds", type=int, default=60,
+                        help="Codex・Antigravity の実行後に利用率の反映を待つ秒数")
     parser.add_argument("--dry-run", action="store_true",
-                        help="プラン表示のみ（既定。claudeを呼ばない）")
+                        help="プラン表示のみ（既定。モデルを呼ばない）")
     parser.add_argument("--execute", action="store_true",
-                        help="実際にclaudeを実行して枠を消費する")
+                        help="実際にモデルを実行して枠を消費する")
     parser.add_argument("--i-understand-this-burns-quota", action="store_true",
                         help="--execute と併せて必須の確認フラグ")
     parser.add_argument("--mock", action="store_true",
-                        help="claudeを呼ばずに模擬データで記録・集計を検証する")
+                        help="モデルを呼ばずに模擬データで記録・集計を検証する")
+    parser.add_argument("--single-model", action="store_true",
+                        help="サブエージェントと Advisor を禁止し、モデル ID を厳密に検査する")
     parser.add_argument("--config", action="append", metavar="[name=]model:effort",
-                        help="構成（複数可）。既定: opus-medium/opus-high/sonnet-high")
+                        help="構成（複数可）。既定はプロバイダー別")
     parser.add_argument("--tasks", help="課題名をカンマ区切りで指定（既定: 全部）")
     parser.add_argument("--blocks", type=int, default=1,
                         help="構成ごとのブロック繰り返し数（既定1）")
@@ -661,7 +709,17 @@ def main(argv=None):
     if args.blocks < 1:
         parser.error("--blocks は1以上")
 
-    configs = parse_configs(args.config)
+    if args.settle_seconds < 0 or args.usage_timeout <= 0:
+        parser.error("反映待ちは0秒以上、取得タイムアウトは正の値を指定してください")
+    if args.single_model and args.provider != "claude":
+        parser.error("--single-model は Claude 専用です")
+    configs = parse_configs(args.config or providers.DEFAULTS.get(args.provider))
+    if args.provider == "antigravity":
+        for config in configs:
+            if not config["model"].startswith("gemini-") or not config["model"].endswith("-" + config["effort"]):
+                parser.error("Gemini の effort 付きモデル ID と一致する effort を指定してください")
+    if args.single_model and any(c["model"] in ("opus", "sonnet", "haiku") for c in configs):
+        parser.error("--single-model では完全なモデル ID を指定してください")
     selected = [t.strip() for t in args.tasks.split(",")] if args.tasks else None
     tasks = discover_tasks(selected)
     plan = build_plan(args, configs, tasks)
@@ -670,7 +728,7 @@ def main(argv=None):
     if args.mock or args.execute:
         execute(args, plan)
     else:
-        print("\ndry-runのため、claudeは呼んでいません。実実行は "
+        print("\ndry-runのため、モデルは呼んでいません。実実行は "
               "--execute --i-understand-this-burns-quota を付けてください。")
     return 0
 
