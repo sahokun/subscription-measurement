@@ -1,9 +1,14 @@
 """Quota readers and task adapters for Codex and Antigravity."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
+from pathlib import Path
+import shutil
 import subprocess
 import threading
 import time
+import uuid
 
 DEFAULTS = {
     "codex": ["astra-medium=gpt-6.3-astra:medium", "astra-low=gpt-6.3-astra:low",
@@ -12,6 +17,51 @@ DEFAULTS = {
                     "neon-high=gemini-4-neon-high:high",
                     "helium-medium=gemini-helium-medium:medium"],
 }
+
+
+AGY_HOME_VOLUME = "subscription-measurement-agy-home"
+AGY_QUOTA_READS = 8
+# 毎回空のホームに認証情報だけを写し、前の課題の会話記録を見せない。
+AGY_ENTRY = """
+set -eu
+d=.gemini/antigravity-cli
+mkdir -p "$HOME/$d"
+for f in antigravity-oauth-token-unified antigravity-oauth-token-unified-session installation_id; do
+  cp "/auth/$d/$f" "$HOME/$d/$f"
+done
+cp -r /auth/.gemini/config "$HOME/.gemini/config"
+rc=0
+agy "$@" || rc=$?
+if [ -d /transcript ]; then
+  find "$HOME/$d/brain" -name transcript_full.jsonl -not -path '*/chunks/*' | while read -r f; do
+    cp "$f" "/transcript/$(echo "${f#"$HOME/$d/brain/"}" | cut -d/ -f1).jsonl"
+  done
+fi
+exit $rc
+"""
+
+
+def agy_command(image, workdir=None, name=None):
+    """agy の起動コマンド。image があれば、作業コピーだけを見せたコンテナで動かす。"""
+    if not image:
+        return ["agy"]
+    binary = shutil.which("agy")
+    if not binary:
+        raise RuntimeError("agy not found")
+    cmd = ["docker", "run", "--rm", "--cap-drop", "ALL",
+           "--security-opt", "no-new-privileges",
+           "--user", f"{os.getuid()}:{os.getgid()}",
+           "-v", f"{Path(binary).resolve()}:/usr/local/bin/agy:ro",
+           "--tmpfs", f"/home/bench:exec,mode=700,uid={os.getuid()},gid={os.getgid()}",
+           "-v", f"{AGY_HOME_VOLUME}:/auth:ro"]
+    if name:
+        cmd += ["--name", name]
+    if workdir:
+        workdir = Path(workdir).resolve()
+        transcript = workdir.with_name(workdir.name + "-transcript")
+        transcript.mkdir(exist_ok=True)
+        cmd += ["-v", f"{workdir}:/work", "-v", f"{transcript}:/transcript"]
+    return cmd + [image, "sh", "-c", AGY_ENTRY, "agy"]
 
 
 def codex_limits(timeout):
@@ -44,7 +94,7 @@ def codex_limits(timeout):
             proc.kill()
 
 
-def read_quota(provider, timeout):
+def read_quota(provider, timeout, agy_image=None):
     if provider == "codex":
         limits = codex_limits(timeout)
         windows = {v["windowDurationMins"]: v for v in
@@ -53,7 +103,16 @@ def read_quota(provider, timeout):
         return {"seven_day": week["usedPercent"], "five_hour": short["usedPercent"],
                 "reset": week.get("resetsAt"), "short_reset": short.get("resetsAt")}
 
-    output = subprocess.check_output(["agy", "usage", "--json"], timeout=timeout)
+    # サーバーは新旧の値を不規則に返す。利用率は使うほど増えるため、最大値を最新とみなす。
+    with ThreadPoolExecutor(AGY_QUOTA_READS) as pool:
+        readings = list(pool.map(lambda _: antigravity_limits(timeout, agy_image),
+                                 range(AGY_QUOTA_READS)))
+    return latest_reading(readings)
+
+
+def antigravity_limits(timeout, image):
+    output = subprocess.check_output(
+        agy_command(image) + ["usage", "--json"], timeout=timeout)
     groups = json.loads(output)["command"]["data"]["groups"]
     group = next((g for g in groups if g["name"] == "Gemini Models"), None)
     if group is None:
@@ -63,6 +122,15 @@ def read_quota(provider, timeout):
     return {"seven_day": 100 * (1 - week["remaining_fraction"]),
             "five_hour": 100 * (1 - short["remaining_fraction"]),
             "reset": week.get("reset_time"), "short_reset": short.get("reset_time")}
+
+
+def latest_reading(readings):
+    latest = {}
+    for value, reset in (("seven_day", "reset"), ("five_hour", "short_reset")):
+        newest = max(r[reset] or "" for r in readings)
+        latest[value] = max(r[value] for r in readings if (r[reset] or "") == newest)
+        latest[reset] = newest or None
+    return latest
 
 
 def parse_result(provider, stdout):
@@ -93,17 +161,28 @@ def parse_result(provider, stdout):
 
 def run_task(args, config, task, workdir):
     prompt = task["prompt"].read_text(encoding="utf-8")
+    container = None
     if args.provider == "codex":
         cmd = ["codex", "exec", "--json", "--ephemeral", "--skip-git-repo-check",
                "--sandbox", "workspace-write", "--ignore-rules", "--ignore-user-config",
                "--model", config["model"], "-c",
                "model_reasoning_effort=" + json.dumps(config["effort"]), prompt]
     else:
-        cmd = ["agy", "--mode", "accept-edits", "--output-format", "json",
-               "--model", config["model"], "--effort", config["effort"], "-p", prompt]
+        if args.agy_image:
+            container = f"agy-bench-{uuid.uuid4().hex[:12]}"
+        cmd = agy_command(args.agy_image, workdir, container)
+        if args.agy_image:
+            cmd.append("--dangerously-skip-permissions")
+        cmd += ["--mode", "accept-edits", "--output-format", "json",
+                "--model", config["model"], "--effort", config["effort"], "-p", prompt]
     started = time.monotonic()
-    proc = subprocess.run(cmd, cwd=workdir, capture_output=True, text=True,
-                          encoding="utf-8", errors="replace", timeout=args.task_timeout)
+    try:
+        proc = subprocess.run(cmd, cwd=workdir, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=args.task_timeout)
+    except subprocess.TimeoutExpired:
+        if container:
+            subprocess.run(["docker", "rm", "-f", container], capture_output=True)
+        raise
     try:
         result = parse_result(args.provider, proc.stdout)
     except (ValueError, AttributeError, TypeError):

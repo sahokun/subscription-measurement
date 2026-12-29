@@ -258,7 +258,8 @@ def get_reading(args, label, previous_as_of=None):
         if args.provider != "claude":
             if previous_as_of is not None:
                 time.sleep(args.settle_seconds)
-            reading = providers.read_quota(args.provider, args.usage_timeout)
+            reading = providers.read_quota(
+                args.provider, args.usage_timeout, args.agy_image)
             if not all(0 <= reading[key] <= 100 for key in ("seven_day", "five_hour")):
                 raise ValueError("invalid quota percentage")
             reading["as_of"] = now_iso()
@@ -478,6 +479,8 @@ def print_plan(args, plan):
               f"({c['model']} / effort={c['effort']}): {names}")
     print(f"記録先: {args.out} (.jsonl / .csv)")
     print(f"単一モデル検査: {args.single_model}")
+    if args.provider == "antigravity":
+        print(f"agy の実行環境: {args.agy_image or 'ホスト'}")
     print(f"2倍補正: {args.double_quota}")
 
 
@@ -683,6 +686,8 @@ def main(argv=None):
     parser.add_argument("--out", help="記録ファイルのベースパス（拡張子なし）")
     parser.add_argument("--claude-bin", default="claude",
                         help="claude実行ファイル（既定: claude）")
+    parser.add_argument("--agy-image",
+                        help="agy を隔離実行する Docker イメージ（コンテナ内では全操作を許可）")
     parser.add_argument("--permission-mode", default="acceptEdits",
                         help="Claude Codeのpermission mode（既定 acceptEdits）")
     parser.add_argument("--max-turns", type=int, default=30)
@@ -711,6 +716,8 @@ def main(argv=None):
 
     if args.settle_seconds < 0 or args.usage_timeout <= 0:
         parser.error("反映待ちは0秒以上、取得タイムアウトは正の値を指定してください")
+    if args.agy_image and args.provider != "antigravity":
+        parser.error("--agy-image は Antigravity 専用です")
     if args.single_model and args.provider != "claude":
         parser.error("--single-model は Claude 専用です")
     configs = parse_configs(args.config or providers.DEFAULTS.get(args.provider))

@@ -31,7 +31,20 @@ python3 runner.py --provider antigravity --tasks billing-bugfix,spec-feature,log
 
 実測は利用枠を消費します。最初は課題を `interval-merge` に絞り、`--dry-run` を `--execute --i-understand-this-burns-quota` に置き換えてください。課題は隔離した環境で実行してください。Codex は workspace-write とユーザー設定・ルールの読み込みを省くオプションを使用し、Antigravity は accept-edits モードを使います。モデル名は要求した構成を示します。`--single-model` は Claude 専用です。
 
-実行後の反映待ちは既定60秒で、`--settle-seconds` で変更できます。Codex の消費量が表示上ゼロでも、1ポイント未満の変化があり得ます。Antigravity は更新の最小単位が不明なため誤差幅を表示しません。出力先と集計はサービスごとに分け、月額は `aggregate.py --monthly-fee` で指定してください。API換算額など取得できない値は表で「-」と表示します。
+実行後の反映待ちは既定60秒で、`--settle-seconds` で変更できます。Codex の消費量が表示上ゼロでも、1ポイント未満の変化があり得ます。Antigravity は同じ時点でも新旧の値を不規則に返すため、8回読んで最大値を採ります。使っていない間に値が下がることもあり、更新の最小単位も不明なため、誤差幅は表示しません。出力先と集計はサービスごとに分け、月額は `aggregate.py --monthly-fee` で指定してください。API換算額など取得できない値は表で「-」と表示します。
+
+### Antigravity を Docker で隔離する
+
+`agy` は非対話モードでシェルコマンドの確認を自動で拒否し、その時点で課題を打ち切ります。課題を解かせるには全操作の許可が必要なため、Docker コンテナの中だけで許可します。Linux と Docker が必要です。
+
+```bash
+docker build -t subscription-measurement-agy -f docker/agy.Dockerfile docker
+docker/agy-login.sh
+python3 runner.py --provider antigravity --agy-image subscription-measurement-agy \
+  --tasks billing-bugfix,spec-feature,log-forensics --dry-run
+```
+
+ログインは初回だけ必要です。認証情報は Docker ボリューム `subscription-measurement-agy-home` に保存されます。課題ごとに空のホームで起動し、見せるのは作業コピー、`agy` 本体、この認証情報、会話記録の出力先だけです。コンテナ内の `agy` は認証情報を読むことができ、インターネットにも接続できます。会話記録は `results/work-…/<実行ID>-transcript/` に残り、使用モデルと権限拒否の有無を確認できます。
 
 ## Claude Code の本測定
 
@@ -75,25 +88,7 @@ python3 runner.py --single-model --config sonnet-high=claude-sonnet-5-6:high --t
 | cron-next | cron式の次回実行時刻（ステップ・曜日OR条件・うるう年） |
 | rate-limiter | トークンバケット（補充・容量上限・時刻巻き戻し・非破壊な残量確認） |
 
-### Codex と Antigravity
-
-測定する CLI にサブスクリプションでログインし、同じアカウントでの並行利用を止めます。次のコマンドで重量3課題の実行計画を確認できます。
-
-```bash
-python3 runner.py --provider codex --tasks billing-bugfix,spec-feature,log-forensics --dry-run
-python3 runner.py --provider antigravity --tasks billing-bugfix,spec-feature,log-forensics --dry-run
-```
-
-| 指定 | 既定の構成 | 利用率の取得 |
-|---|---|---|
-| codex | GPT-6.3 Astra medium / low、GPT-6.2 Sol high | app-server の account/rateLimits/read から5時間・週間の使用率を整数％で取得 |
-| antigravity | Carbon medium、Neon high、Helium medium | agy usage --json の Gemini Models の残量比率を使用率に変換 |
-
-実測は利用枠を消費します。最初は課題を `interval-merge` に絞り、`--dry-run` を `--execute --i-understand-this-burns-quota` に置き換えてください。課題は隔離した環境で実行してください。Codex は workspace-write とユーザー設定・ルールの読み込みを省くオプションを使用し、Antigravity は accept-edits モードを使います。モデル名は要求した構成を示します。`--single-model` は Claude 専用です。
-
-実行後の反映待ちは既定60秒で、`--settle-seconds` で変更できます。Codex の消費量が表示上ゼロでも、1ポイント未満の変化があり得ます。Antigravity は更新の最小単位が不明なため誤差幅を表示しません。出力先と集計はサービスごとに分け、月額は `aggregate.py --monthly-fee` で指定してください。API換算額など取得できない値は表で「-」と表示します。
-
-## Claude Code の本測定用（重い3件）
+### 本測定用（重い3件）
 
 性質の違う3件で、探索量・文脈量・テスト往復がeffort差に出るよう設計しています。難易度目標はOpus mediumの成功率50〜80%程度で、highで上がる余地があることです（モデル実測ではなく、エッジケース数と探索量からの設計目標です）。
 
